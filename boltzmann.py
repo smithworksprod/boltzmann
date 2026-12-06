@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Restricted Boltzmann machine on the GPU, with a live view.
 
-784 visible units (one per MNIST pixel) + 400 hidden units, all stochastic 0/1.
+784 visible units (one per MNIST pixel) + n x n hidden units (20 x 20 at start,
+`hidden` command), all stochastic 0/1.
 "Restricted" = weights only between a visible and a hidden unit; none inside a
 layer. Units in one layer are then independent given the other layer, so a whole
 layer is sampled in one GPU step:
@@ -26,8 +27,8 @@ import time
 import numpy as np
 import torch
 
-SIDE, HSIDE = 28, 20
-NV, NH = SIDE * SIDE, HSIDE * HSIDE
+SIDE, HSIDE = 28, 20  # HSIDE: hidden layer side at startup
+NV = SIDE * SIDE
 DATA = "/data"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CTL = os.path.join(HERE, "ctl")
@@ -72,6 +73,7 @@ class RBM:
         self.gen = torch.Generator(device=DEV).manual_seed(seed)
         self.train = train
         self.chains = 256  # parallel copies of each network
+        self.hside, self.nh = HSIDE, HSIDE * HSIDE  # hidden layer: hside x hside units
         self.pool = torch.arange(len(train[0]), device=DEV)  # training examples in use
         self.T, self.lr, self.decay = 1.0, 0.01, 0.0002
         self.sleep = 1  # dream steps (hidden then visible) per learning cycle
@@ -79,9 +81,9 @@ class RBM:
         self.phase = "dream"
         self.hold = torch.zeros(NV, dtype=torch.bool, device=DEV)  # pinned visibles of Fv[0]
         self.Dv = self.batch()  # clamped networks: visibles = data
-        self.Dh = self.coin(self.chains, NH)
+        self.Dh = self.coin(self.chains, self.nh)
         self.Fv = self.coin(self.chains, NV)  # free networks
-        self.Fh = self.coin(self.chains, NH)
+        self.Fh = self.coin(self.chains, self.nh)
         self.reset()
 
     def rand(self, *shape):
@@ -100,12 +102,39 @@ class RBM:
         self.Dv, self.Dh, self.Fv, self.Fh = self.Dv[i], self.Dh[i], self.Fv[i], self.Fh[i]
         self.chains = n
 
+    def set_hidden(self, side):
+        """Resize the hidden layer to side x side units. Units that still fit keep
+        their weights and state (a unit's place in the square means nothing); extra
+        ones start as reset() would make them; units past the new size are dropped."""
+        old = {"W": self.W, "c": self.c, "signal": self.signal, "Dh": self.Dh, "Fh": self.Fh}
+        keep = min(self.nh, side * side)
+        self.hside, self.nh = side, side * side
+        self.W = 0.01 * torch.randn(NV, self.nh, device=DEV, generator=self.gen)
+        self.c = torch.zeros(self.nh, device=DEV)
+        self.signal = torch.zeros(NV, self.nh, device=DEV)
+        self.Dh, self.Fh = self.coin(self.chains, self.nh), self.coin(self.chains, self.nh)
+        for name, was in old.items():
+            getattr(self, name)[..., :keep] = was[..., :keep]
+
+    def state(self):
+        """Everything save/load keeps: the weights, and the dream so it can resume."""
+        return {"W": self.W, "a": self.a, "c": self.c, "updates": self.updates, "Fv": self.Fv}
+
+    def adopt(self, z):
+        """Take over a saved state(), whatever hidden size it has."""
+        self.set_hidden(math.isqrt(z["W"].shape[1]))
+        self.W, self.a, self.c, self.updates = z["W"], z["a"], z["c"], z["updates"]
+        self.signal.zero_()
+        self.signal_n = 0
+        if z.get("Fv") is not None and len(z["Fv"]) == self.chains:
+            self.Fv = z["Fv"]  # else: copies changed since the save; dream restarts
+
     def reset(self):
-        self.W = 0.01 * torch.randn(NV, NH, device=DEV, generator=self.gen)
+        self.W = 0.01 * torch.randn(NV, self.nh, device=DEV, generator=self.gen)
         self.a = torch.zeros(NV, device=DEV)  # visible biases
-        self.c = torch.zeros(NH, device=DEV)  # hidden biases
+        self.c = torch.zeros(self.nh, device=DEV)  # hidden biases
         self.updates = 0
-        self.signal = torch.zeros(NV, NH, device=DEV)  # running average of dW
+        self.signal = torch.zeros(NV, self.nh, device=DEV)  # running average of dW
         self.signal_n = 0  # updates averaged so far
         self.fill = None  # persistent networks for completion()
 
@@ -160,6 +189,22 @@ class RBM:
             v[:, lo:] = self.sample(p)
             votes = votes + p
         return float(((votes / steps > 0.5) == (x[:, lo:] > 0.5)).float().mean())
+
+    def usage(self, x):
+        """For each hidden unit, the bits of information its state carries about
+        which of the digits x is showing (mutual information, at T=1):
+
+            I_j = H(mean_v p_j(v)) - mean_v H(p_j(v)),   H(p) = entropy of a p-coin
+
+        0 for a unit that is stuck on or off, 0 for one that flips at random
+        whatever the digit, 1 for one firmly on for half the digits and off for the rest.
+        """
+        p = torch.sigmoid(x @ self.W + self.c)
+
+        def H(q):
+            return -(torch.xlogy(q, q) + torch.xlogy(1 - q, 1 - q)) / math.log(2)
+
+        return (H(p.mean(0)) - H(p).mean(0)).clamp_min(0)
 
     def run(self):
         """Endless generator; each next() samples one whole layer (in every copy)."""
@@ -224,11 +269,39 @@ def selftest():
     for n in (1, 700):
         shown = bm.Fv[0].clone()
         bm.resize(n)
-        assert bm.Fv.shape == (n, NV) and bm.Dh.shape == (n, NH) and (bm.Fv[0] == shown).all()
+        assert bm.Fv.shape == (n, NV) and bm.Dh.shape == (n, bm.nh) and (bm.Fv[0] == shown).all()
         u = bm.updates
         while bm.updates < u + 3:
             next(run)
         assert bm.Dv.shape == (n, NV) and torch.isfinite(bm.W).all()
+    # resizing the hidden layer: kept units keep their weights, learning carries on,
+    # also when it lands in the middle of a cycle
+    for side in (30, 7):
+        kept, n = bm.W[:, :49].clone(), bm.updates
+        next(run)
+        bm.set_hidden(side)
+        assert bm.W.shape == (NV, side * side) and (bm.W[:, :49] == kept).all()
+        while bm.updates < n + 3:
+            next(run)
+        assert bm.Fh.shape == (bm.chains, side * side) and torch.isfinite(bm.W).all()
+    saved = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in bm.state().items()}
+    bm.set_hidden(12)
+    bm.adopt(saved)
+    assert bm.hside == 7 and (bm.W == saved["W"]).all() and (bm.Fv == saved["Fv"]).all()
+    for _ in range(5):
+        next(run)
+    bm.set_hidden(20)
+    while bm.updates < n + 200:
+        next(run)
+    info = bm.usage(ones)
+    assert info.shape == (bm.nh,) and 0 < float(info.mean()) < 1 and float(info.max()) <= 1
+    x = torch.zeros(4, NV, device=DEV)
+    x[::2, 0] = 1  # pixel 0 on in half the "digits"
+    bm.W.zero_()
+    bm.c.zero_()  # unit 1: coin flip whatever the input
+    bm.c[0] = -50  # unit 0: stuck off
+    bm.W[0, 2], bm.c[2] = 100, -50  # unit 2: on exactly when pixel 0 is on
+    assert [round(float(v), 3) for v in bm.usage(x)[:3]] == [0, 0, 1]
     print(f"selftest ok on {DEV} (dream/data correlation {corr:.2f}, "
           f"completion {score:.1%} vs blank {blank:.1%}, signal {bm.gap():.1e})")
 
@@ -258,6 +331,9 @@ def main():
         elif cmd == "dream":  # dream <n>: dream steps per cycle (takes effect next cycle)
             assert 1 <= int(a[0]) <= 1000, "1 to 1000"
             bm.sleep = int(a[0])
+        elif cmd == "hidden":  # hidden <n>: hidden layer becomes n x n units
+            assert 1 <= int(a[0]) <= 100, "1 to 100"
+            bm.set_hidden(int(a[0]))
         elif cmd == "copies":  # copies <n>: parallel copies of each network
             assert 1 <= int(a[0]) <= 65536, "1 to 65536"
             bm.resize(int(a[0]))
@@ -288,10 +364,9 @@ def main():
         elif cmd == "speed":  # speed <layer steps per second> | speed max
             st["speed"] = None if a[0] == "max" else float(a[0])
         elif cmd == "save":
-            torch.save({"W": bm.W, "a": bm.a, "c": bm.c, "updates": bm.updates}, weights)
+            torch.save(bm.state(), weights)
         elif cmd == "load":
-            z = torch.load(weights, map_location=DEV)
-            bm.W, bm.a, bm.c, bm.updates = z["W"], z["a"], z["c"], z["updates"]
+            bm.adopt(torch.load(weights, map_location=DEV))
             hist.clear()  # a different network: its history is not on record
         elif cmd == "defaults":  # settings back to startup values; weights untouched
             for c in DEFAULTS:
@@ -317,15 +392,18 @@ def main():
     small = pygame.font.Font(None, 24)
     clock = pygame.time.Clock()
     owed, rate, done, mark = 0.0, 0.0, 0, time.time()
-    hist = []  # (weight updates, completion %, learning signal x1000), for the graphs
+    # (weight updates, completion %, learning signal x1000, hidden-unit use in bits), for the graphs
+    hist = []
     probe = test[0][:500]  # unseen digits for the completion score
     blank = 1 - float(probe[:, NV // 2:].mean())  # score of guessing "all off"
     score, scored = bm.completion(probe), time.time()
+    info = bm.usage(probe)  # per hidden unit, bits about the digit
 
-    def grid(units, side, x, y, cell):
+    def grid(units, side, x, y, size):
+        """Draw side x side units as a square `size` pixels wide."""
         on = (units.reshape(side, side).T > 0).cpu().numpy().astype(np.uint8) * 255
         img = pygame.surfarray.make_surface(np.repeat(on[:, :, None], 3, axis=2))
-        screen.blit(pygame.transform.scale(img, (cell * side, cell * side)), (x, y))
+        screen.blit(pygame.transform.scale(img, (size, size)), (x, y))
 
     def text(s, x, y, color=(170, 170, 170)):
         screen.blit(font.render(s, True, color), (x, y))
@@ -361,9 +439,9 @@ def main():
             pygame.draw.line(screen, GRID, (px, to_y(v)), (px + pw, to_y(v)))
             note(f"{v:g}", px - 8, to_y(v) - 8, right=True)
         for u in lin_ticks(x0, x1, 5):
-            if to_x(u) < px + pw - 320:  # keep clear of the axis name
+            if to_x(u) < px + pw - 190:  # keep clear of the axis name
                 note(f"{int(u):,}", to_x(u) - 10, py + ph + 8)
-        note(f"weight updates (latest {x1:,})", px + pw, py + ph + 8, right=True)
+        note("weight updates", px + pw, py + ph + 8, right=True)
         if ref:
             pygame.draw.line(screen, INK2, (px, to_y(ref[0])), (px + pw, to_y(ref[0])))
             note(ref[1], px + pw - 4, to_y(ref[0]) + 5, right=True)
@@ -401,10 +479,11 @@ def main():
             owed = min(owed, 1e6) % 1 if st["speed"] else 0.0
         if time.time() - scored >= 0.5:  # ~6 ms of GPU twice a second
             score, scored = bm.completion(probe), time.time()
+            info = bm.usage(probe)
             # nothing new unless weights moved; skip the untrained net, whose ~50%
             # score would squash everything after it into the top of the graph
             if bm.updates and (not hist or hist[-1][0] != bm.updates):
-                hist.append((bm.updates, score * 100, bm.gap() * 1000))
+                hist.append((bm.updates, score * 100, bm.gap() * 1000, float(info.mean())))
             if len(hist) > 4000:
                 # shortcut: halves resolution of the whole record when full (brief spikes
                 # can vanish); keep full history on disk if that ever matters
@@ -414,35 +493,41 @@ def main():
 
         w, h = screen.get_size()
         gap = 20
-        cell = max(1, min((w - 5 * gap) // (2 * (SIDE + HSIDE)), (h - 150 - 330) // SIDE))  # 330: room for the graphs
-        net = cell * (SIDE + HSIDE) + gap  # width of one network (visible + hidden)
+        # visible and hidden squares are the same size; 330: room for the graphs
+        sq = SIDE * max(1, min((w - 5 * gap) // (4 * SIDE), (h - 150 - 330) // SIDE))
+        net = 2 * sq + gap  # width of one network (visible + hidden)
         x0, y0 = (w - 2 * net - gap) // 2, 140
         screen.fill((60, 60, 60))
         live = (255, 200, 0)
         for v, hid, x, name in ((bm.Dv, bm.Dh, x0, "wake"), (bm.Fv, bm.Fh, x0 + net + gap, "dream")):
             active = not st["paused"] and bm.phase == name
-            label = ("CLAMPED (wake): visible units held on a digit" if name == "wake"
+            label = ("CLAMPED (wake): visible held on a digit" if name == "wake"
                      else "FREE (dream): every unit sampled")
             text(label, x, y0 - 30, live if active else (170, 170, 170))
-            grid(v[0], SIDE, x, y0, cell)
-            grid(hid[0], HSIDE, x + cell * SIDE + gap, y0, cell)
-            text("hidden", x + cell * SIDE + gap, y0 + cell * HSIDE + 8)
+            grid(v[0], SIDE, x, y0, sq)
+            grid(hid[0], bm.hside, x + sq + gap, y0, sq)
+            text(f"hidden {bm.hside} x {bm.hside}", x + sq + gap, y0 - 30)
         text(f"{'PAUSED' if st['paused'] else 'RUNNING'}   learning {'ON' if bm.learning else 'off'}   "
              f"T {bm.T:g}   lr {bm.lr:g}   weight updates {bm.updates:,}   digits {st['digits']}   "
              f"{rate:,.0f} layer steps/s   held {int(bm.hold.sum())}   | {st['last']}", 10, 8, live)
-        text(f"restricted Boltzmann machine on {device}   {NV} visible + {NH} hidden   {bm.chains:,} copies   "
+        text(f"restricted Boltzmann machine on {device}   {NV} visible + {bm.nh:,} hidden ({bm.hside} x {bm.hside})   {bm.chains:,} copies   "
              f"cycle = 1 wake step + {bm.sleep} dream step{'s' * (bm.sleep > 1)}",
              10, 38)
-        top = y0 + cell * SIDE + 20
+        top = y0 + sq + 20
         if h - top - 10 >= 150:
-            cw = cell * (SIDE + HSIDE) + gap
-            chart(x0, top, cw, h - top - 10,
-                  f"Completion score: {score:.1%} of hidden pixels right ({len(probe)} unseen digits, bottom half hidden)",
+            cw = (2 * net + gap - 2 * gap) // 3  # three graphs across both networks
+            ch = h - top - 10
+            chart(x0, top, cw, ch,
+                  f"Completion: {score:.1%} of hidden pixels right (bottom half of {len(probe)} unseen digits)",
                   (51, 140, 237), 1, ref=(blank * 100, f"all-off guess {blank:.1%}"))
-            chart(x0 + net + gap, top, cw, h - top - 10,
-                  f"Learning signal: {f'{bm.gap() * 1000:.2f}' if bm.signal_n else 'none yet'} (data-vs-dream pair gap x1000, ~1000-update average, log scale"
-                  f"{')' if bm.learning else '; frozen, learning off)'}",
+            chart(x0 + cw + gap, top, cw, ch,
+                  f"Learning signal: {f'{bm.gap() * 1000:.2f}' if bm.signal_n else 'none yet'} (data-vs-dream gap x1000, log scale)"
+                  f"{'' if bm.learning else ' [frozen: learning off]'}",
                   (231, 102, 36), 2, log=True)
+            chart(x0 + 2 * (cw + gap), top, cw, ch,
+                  f"Hidden-unit use: {float(info.mean()):.2f} bits/unit average, "
+                  f"{int((info < 0.05).sum())} of {bm.nh:,} idle (<0.05 bits)",
+                  (0, 168, 136), 3)
         pygame.display.flip()
         clock.tick(60)
 
