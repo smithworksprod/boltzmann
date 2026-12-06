@@ -1,0 +1,69 @@
+#!/bin/sh
+# ./bm help                         list every command
+# ./bm start | stop | log | test     manage the container
+# ./bm <command...>                  send a command to the running network
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+start)
+  # Window goes to the sway session on the monitor (~/AGENT.md) through its
+  # Xwayland on :0; SDL's native Wayland driver segfaults in this image.
+  # --network=host: DNS is broken on this box's rootless bridge network
+  docker build -q --network=host -t rbm . && docker run -d --rm --gpus all --name rbm \
+    -v "$PWD":/app -v /tmp/.X11-unix:/tmp/.X11-unix \
+    -e DISPLAY=:0 -e SDL_VIDEODRIVER=x11 rbm ;;
+stop) docker stop rbm ;;
+log)  docker logs -f rbm ;;
+test) docker run --rm --gpus all -v "$PWD":/app rbm python3 boltzmann.py test ;;
+help|"") cat <<'EOF'
+Usage: ./bm <command>          (run from this folder)
+
+Container
+  start            build the image if needed, open the window, start the network
+  stop             close the window; anything not saved is lost
+  snap             save a picture of the window to snapshot.png
+  log              follow the log of commands received (Ctrl-C to leave)
+  test             run the self-test in a separate container
+  help             show this text
+
+Learning
+  learn on|off     switch weight learning on or off; sampling continues either way
+  lr <x>           learning rate: size of each weight step (default 0.01)
+  digits <d...>    train only on these digits, e.g. digits 0 3 7; digits all
+  reset            forget everything learned (fresh random weights); clears the graphs
+  save             write the weights to weights.pt (overwrites)
+  load             read the weights back from weights.pt
+
+Sampling
+  temp <T>         temperature (default 1); higher is noisier, near 0 is frozen
+  speed <n>        whole-layer steps per second, e.g. speed 10
+  speed max        as fast as the hardware allows (default)
+  pause | run      freeze or resume everything
+  defaults         restore the startup settings: temp 1, lr 0.01, digits all,
+                   copies 256, dream 1, speed max. Weights, learning on/off,
+                   pause and pinned units are left as they are
+  dream <n>        dream steps per learning cycle, 1 to 1000 (default 1); more gives
+                   better dream statistics but fewer weight updates per second
+  copies <n>       parallel copies of each network, 1 to 65536 (default 256);
+                   the window shows copy 0
+
+Left side (CLAMPED): visible units held on a digit
+  show <d> [k]     clamp the k-th training example of digit d (k from 0);
+                   use with learning off, or the next cycle replaces it
+
+Right side (FREE): the dream you see on screen
+  cue <d> [k]      set the visible units to the k-th unseen test example of d
+  hold <part>      pin part of the visible units at their current values:
+                   top | bottom | left | right | all
+  free             release pinned units
+  noise [pct]      flip pct% of the units that are not pinned (default 20)
+  random           randomise the units that are not pinned
+
+Example, pattern completion:
+  ./bm learn off; ./bm cue 3; ./bm hold top; ./bm noise 30
+EOF
+  ;;
+*)
+  # the FIFO has no reader unless the app is up; writing would hang
+  [ -n "$(docker ps -q -f name=rbm)" ] || { echo "not running: ./bm start"; exit 1; }
+  echo "$*" > ctl ;;
+esac

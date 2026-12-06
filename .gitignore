@@ -1,0 +1,13 @@
+# Python bytecode cache
+__pycache__/
+
+# command pipe, recreated by the running network
+ctl
+
+# generated at runtime by ./bm save and ./bm snap
+weights.pt
+weights.pt.bak
+snapshot.png
+
+# macOS
+.DS_Store
